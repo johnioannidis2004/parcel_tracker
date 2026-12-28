@@ -152,6 +152,7 @@ export async function readResult(parcel, result) {
     checkedAt: now,
     note: '',
     noteCode: '',
+    needsPlaces: false, // Daybook sets this when it heard news but could not look up the places
     status: result.status,
     carrierKey: result.carrier.key || parcel.carrierKey,
     carrierName: result.carrier.name || parcel.carrierName,

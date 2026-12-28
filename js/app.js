@@ -2,6 +2,7 @@ import { Globe, angleBetween, toVector } from './globe.js';
 import { combobox } from './combobox.js';
 import { findPlace, suggestPlaces } from './places.js';
 import { buildSamples } from './samples.js';
+import { isLinked, readLink, saveLink, sync } from './daybook.js';
 import {
   STATUSES, addNumber, checkKey, fetchParcels, getKey, listAccount, loadCarriers, readResult, setKey, statusOf,
 } from './tracking.js';
@@ -49,11 +50,13 @@ function formatDate(iso, options) {
 
 /* ---------- state ---------- */
 
+readLink();
 let parcels = readParcels();
 let selectedId = null;
 let syncing = false;
 let syncError = '';
 let syncedAt = '';
+let daybookError = '';
 
 function readParcels() {
   try {
@@ -67,8 +70,9 @@ function readParcels() {
 function save() {
   try {
     localStorage.setItem(STORE, JSON.stringify(parcels));
+    saveLink();
   } catch {
-    toast('This browser is not letting the page save, so parcels will be gone when you close it.');
+    if (!isLinked()) toast('This browser is not letting the page save, so parcels will be gone when you close it.');
   }
 }
 
@@ -84,9 +88,39 @@ function setParcels(next) {
   parcels = next;
   save();
   render();
+  syncDaybook();
 }
 
 const patch = (id, changes) => setParcels(parcels.map((parcel) => (parcel.id === id ? { ...parcel, ...changes } : parcel)));
+
+/* ---------- Daybook ---------- */
+
+const ownParcels = () => parcels.filter((parcel) => !parcel.sample);
+
+async function syncDaybook() {
+  if (!isLinked()) return;
+  const before = daybookError;
+  try {
+    await sync(ownParcels, adoptParcels);
+    daybookError = '';
+  } catch (error) {
+    daybookError = error instanceof TypeError ? '' : error.message; // TypeError: offline
+  }
+  if (before !== daybookError) render();
+}
+
+function adoptParcels(next) {
+  const ids = (list) => list.map((parcel) => parcel.id).sort().join();
+  const arrived = ids(next) !== ids(ownParcels());
+  const changed = JSON.stringify(next) !== JSON.stringify(ownParcels());
+  parcels = [...parcels.filter((parcel) => parcel.sample), ...next];
+  save();
+  if (!changed) return;
+  if (location.hash.startsWith('#parcel/') && !selectedId) route();
+  else render();
+  if (arrived && !selectedId) frameAll();
+  if (parcels.some((parcel) => parcel.needsPlaces)) refresh();
+}
 
 /* ---------- globe ---------- */
 
@@ -193,6 +227,7 @@ function listView() {
         'aria-label': 'Check for updates', onclick: () => refresh({ byHand: true }),
       }, icon('refresh'))),
     live && syncError && h('p', { class: 'sync is-error', role: 'alert' }, syncError),
+    daybookError && h('p', { class: 'sync is-error', role: 'alert' }, daybookError),
     live && !syncError && syncedAt && h('p', { class: 'sync' }, `Checked ${ago(syncedAt)}`),
     parcels.some((parcel) => parcel.sample) && h('div', { class: 'strip' },
       h('span', {}, parcels.every((parcel) => parcel.sample) ? 'These are made-up samples.' : 'Some of these are made-up samples.'),
@@ -275,7 +310,8 @@ function detailView(parcel) {
   const ring = h('svg', { viewBox: '0 0 22 22', 'aria-hidden': 'true' }, h('circle', { class: 'place', cx: 11, cy: 11, r: 7 }));
   const dot = h('svg', { viewBox: '0 0 22 22', 'aria-hidden': 'true' }, h('circle', { class: 'here', cx: 11, cy: 11, r: 6 }));
   const square = h('svg', { viewBox: '0 0 22 22', 'aria-hidden': 'true' }, h('rect', { class: `place${delivered ? ' reached' : ''}`, x: 4, y: 4, width: 14, height: 14, rx: 3 }));
-  const eta = !delivered && parcel.eta && formatDate(parcel.eta, { weekday: 'long', day: 'numeric', month: 'long' });
+  // The carrier's own calendar date, whatever time zone this browser is in.
+  const eta = !delivered && parcel.eta && formatDate(`${parcel.eta.slice(0, 10)}T12:00`, { weekday: 'long', day: 'numeric', month: 'long' });
 
   return [
     h('div', { class: 'detail-bar' },
@@ -367,7 +403,7 @@ async function applyResult(id, result) {
 
 async function refresh({ byHand = false, only } = {}) {
   if (syncing || !getKey()) return;
-  const due = parcels.filter((parcel) => parcel.live && (only ? parcel.id === only : byHand || !isDelivered(parcel)));
+  const due = parcels.filter((parcel) => parcel.live && (only ? parcel.id === only : byHand || parcel.needsPlaces || !isDelivered(parcel)));
   if (!due.length) return;
   syncing = true;
   render();
@@ -411,8 +447,11 @@ async function goLive(parcel) {
 }
 
 setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_EVERY);
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && Date.now() - Date.parse(syncedAt || 0) > REFRESH_EVERY) refresh();
+setInterval(() => { if (!document.hidden) syncDaybook(); }, 60e3);
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden) return;
+  await syncDaybook();
+  if (Date.now() - Date.parse(syncedAt || 0) > REFRESH_EVERY) refresh();
 });
 
 /* ---------- add / edit form ---------- */
@@ -592,7 +631,7 @@ function drawConnect({ error = '', account = null, busy = false } = {}) {
       h('div', { class: 'field' },
         h('label', { for: 'f-key' }, '17TRACK key'),
         h('input', { id: 'f-key', class: 'mono', type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'f-key-hint', 'aria-invalid': error ? 'true' : null }),
-        h('p', { class: 'hint', id: 'f-key-hint' }, 'Saved in this browser only. It is sent to 17TRACK when parcels are checked.'),
+        h('p', { class: 'hint', id: 'f-key-hint' }, `Saved in this browser${isLinked() ? ' and in your Daybook account' : ' only'}. It is sent to 17TRACK when parcels are checked.`),
         error && h('p', { class: 'field-error', role: 'alert' }, error)));
     $('f-key').value = typed;
     foot.replaceChildren(
@@ -640,6 +679,7 @@ $('connect-form').addEventListener('submit', async (event) => {
     return;
   }
   setKey(key);
+  syncDaybook();
   syncError = '';
   drawConnect();
   render();
@@ -649,6 +689,7 @@ $('connect-form').addEventListener('submit', async (event) => {
 
 function disconnect() {
   setKey('');
+  syncDaybook();
   $('connect-dialog').close();
   render();
   toast('Key removed. Your parcels stay here but will not update.');
@@ -703,5 +744,6 @@ setTheme(document.documentElement.dataset.theme);
 document.fonts.ready.then(() => globe.requestDraw());
 
 route({ instant: true });
-refresh();
+if (isLinked()) syncDaybook().then(() => refresh()); // Daybook may bring the key and more parcels
+else refresh();
 for (const parcel of parcels) if (parcel.noteCode === 'pending') watchNew(parcel.id);

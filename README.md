@@ -18,9 +18,13 @@ Carrier data comes from [17TRACK](https://www.17track.net/), which covers more t
 
 Without a key you can still add parcels and fill in the cities yourself.
 
+## Daybook
+
+[Daybook](https://open-daybook.vercel.app) can show this page and shares one parcel list with it. Open this page from Daybook once in each browser. After that, adding, editing or removing a parcel in either place shows up in the other, and the 17TRACK key is shared too. The rules for combining two lists are in `js/daybook.js`.
+
 ## Where data is kept
 
-- Parcels and the 17TRACK key are saved in your browser only. There is no database and no login.
+- Parcels and the 17TRACK key are saved in your browser only, unless you linked Daybook. Then your Daybook account keeps a copy of both. This site itself has no database and no login.
 - On another device, connect the same key and choose **Add them** to bring over the parcels in your 17TRACK account. Parcels you filled in by hand stay on the device where you added them.
 - City names are looked up with Open-Meteo. Tracking numbers and the key go to 17TRACK, through `api/track.py`, which does not store them.
 
@@ -33,6 +37,7 @@ No build step and no packages: plain HTML, CSS and JavaScript, plus one Python f
 | `js/globe.js` | The globe: WebGL dots, routes, markers, camera, mouse, touch and keyboard |
 | `js/app.js` | Parcel list, details, forms, refreshing |
 | `js/tracking.js` | Turns 17TRACK data into parcels |
+| `js/daybook.js` | Shares the parcel list with Daybook |
 | `js/places.js` | Turns carrier wording such as "LEIPZIG - GERMANY" into coordinates |
 | `api/track.py` | Passes requests to 17TRACK, because it cannot be called from a web page |
 
@@ -42,6 +47,7 @@ Run it locally with Python 3.11 or newer:
 python dev/serve.py          # real 17TRACK
 python dev/serve.py --fake   # stand-in data, key: local-test-key-0001
 python dev/test_track.py     # tests
+node dev/test_daybook.mjs    # tests for sharing the list
 ```
 
 ## Credits
