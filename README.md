@@ -1,0 +1,49 @@
+# Parcel Globe
+
+Track parcels from any carrier and see all of them at once on a globe made of dots. Each parcel shows three places:
+
+- **Ring**: the sender
+- **Dot**: the last known location. The dots around it light up.
+- **Square**: the delivery address. It turns green when the parcel arrives.
+
+A solid line is the part already travelled and a dotted line is what is left. The globe is see-through, so parcels on the far side stay visible.
+
+## Live tracking
+
+Carrier data comes from [17TRACK](https://www.17track.net/), which covers more than 3,000 carriers. You need your own key:
+
+1. Create an account at [api.17track.net](https://api.17track.net/). New accounts get 200 parcels free. Checking a parcel again costs nothing.
+2. Copy the security key from [Settings](https://api.17track.net/admin/settings).
+3. On the site, choose **Connect** at the bottom of the parcel list and paste the key.
+
+Without a key you can still add parcels and fill in the cities yourself.
+
+## Where data is kept
+
+- Parcels and the 17TRACK key are saved in your browser only. There is no database and no login.
+- On another device, connect the same key and choose **Add them** to bring over the parcels in your 17TRACK account. Parcels you filled in by hand stay on the device where you added them.
+- City names are looked up with Open-Meteo. Tracking numbers and the key go to 17TRACK, through `api/track.py`, which does not store them.
+
+## How it is built
+
+No build step and no packages: plain HTML, CSS and JavaScript, plus one Python function using only the standard library.
+
+| File | What it does |
+| --- | --- |
+| `js/globe.js` | The globe: WebGL dots, routes, markers, camera, mouse, touch and keyboard |
+| `js/app.js` | Parcel list, details, forms, refreshing |
+| `js/tracking.js` | Turns 17TRACK data into parcels |
+| `js/places.js` | Turns carrier wording such as "LEIPZIG - GERMANY" into coordinates |
+| `api/track.py` | Passes requests to 17TRACK, because it cannot be called from a web page |
+
+Run it locally with Python 3.11 or newer:
+
+```
+python dev/serve.py          # real 17TRACK
+python dev/serve.py --fake   # stand-in data, key: local-test-key-0001
+python dev/test_track.py     # tests
+```
+
+## Credits
+
+Places by [Open-Meteo](https://open-meteo.com/) and [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Open-Meteo is free for non-commercial use. Land outlines by [Natural Earth](https://www.naturalearthdata.com/).
