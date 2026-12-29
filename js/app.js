@@ -4,7 +4,8 @@ import { findPlace, suggestPlaces } from './places.js';
 import { buildSamples } from './samples.js';
 import { isLinked, readLink, saveLink, sync } from './daybook.js';
 import {
-  STATUSES, addNumber, checkKey, fetchParcels, getKey, listAccount, loadCarriers, readResult, setKey, statusOf,
+  STATUSES, addNumber, askCarrier, checkKey, fetchParcels, getKey, isBehind, keepNews, listAccount, loadCarriers, readResult,
+  setKey, statusOf,
 } from './tracking.js';
 
 const STORE = 'parcel-globe.parcels.v1';
@@ -57,6 +58,7 @@ let syncing = false;
 let syncError = '';
 let syncedAt = '';
 let daybookError = '';
+let asking = {}; // the latest on-demand check: { id, busy, message, failed }
 
 function readParcels() {
   try {
@@ -109,7 +111,8 @@ async function syncDaybook() {
   if (before !== daybookError) render();
 }
 
-function adoptParcels(next) {
+function adoptParcels(theirs) {
+  const next = theirs.map((parcel) => keepNews(find(parcel.id), parcel));
   const ids = (list) => list.map((parcel) => parcel.id).sort().join();
   const arrived = ids(next) !== ids(ownParcels());
   const changed = JSON.stringify(next) !== JSON.stringify(ownParcels());
@@ -169,6 +172,7 @@ function route({ instant = false } = {}) {
   const parcel = location.hash.startsWith('#parcel/') ? find(id) : null;
   const before = selectedId;
   selectedId = parcel ? parcel.id : null;
+  if (before !== selectedId && !asking.busy) asking = {};
   render();
   if (parcel) globe.frame(placesOf(parcel), { instant });
   else if (before || instant) frameAll({ instant });
@@ -228,7 +232,8 @@ function listView() {
       }, icon('refresh'))),
     live && syncError && h('p', { class: 'sync is-error', role: 'alert' }, syncError),
     daybookError && h('p', { class: 'sync is-error', role: 'alert' }, daybookError),
-    live && !syncError && syncedAt && h('p', { class: 'sync' }, `Checked ${ago(syncedAt)}`),
+    live && !syncError && syncedAt && h('p', { class: 'sync' },
+      `Read from 17TRACK ${ago(syncedAt)}. 17TRACK asks carriers only every 6 to 24 hours. Open a parcel to ask its carrier now.`),
     parcels.some((parcel) => parcel.sample) && h('div', { class: 'strip' },
       h('span', {}, parcels.every((parcel) => parcel.sample) ? 'These are made-up samples.' : 'Some of these are made-up samples.'),
       h('button', { class: 'text-button', type: 'button', onclick: removeSamples }, 'Remove samples')),
@@ -253,8 +258,17 @@ function lastSeenText(parcel) {
   return `${isDelivered(parcel) ? 'Delivered' : 'Last seen'} in ${[where, ago(last.time)].filter(Boolean).join(', ')}`;
 }
 
+/** Why a parcel stopped updating, or the newest update when it is not the one the last known location came from. */
+function newsText(parcel) {
+  if (parcel.note && parcel.noteCode !== 'pending' && lastOf(parcel)) return parcel.note;
+  const event = parcel.events?.[0];
+  if (!event?.text || isDelivered(parcel) || event.time === lastOf(parcel)?.time) return '';
+  return [event.text, ago(event.time)].filter(Boolean).join(', ');
+}
+
 function row(parcel) {
   const status = statusOf(parcel);
+  const news = newsText(parcel);
   return h('button', { class: `row tone-${status.tone}`, type: 'button', 'data-key': `row-${parcel.id}`, onclick: () => open(parcel.id) },
     h('span', { class: 'row-top' },
       h('span', { class: `row-name${parcel.name ? '' : ' mono'}` }, nameOf(parcel)),
@@ -263,7 +277,8 @@ function row(parcel) {
     h('span', { class: 'ends' },
       h('span', {}, shortPlace(senderOf(parcel)) || 'Sender not shared'),
       h('span', {}, shortPlace(destOf(parcel)) || 'Delivery not shared')),
-    h('span', { class: 'row-last' }, lastSeenText(parcel)));
+    h('span', { class: 'row-last' }, lastSeenText(parcel)),
+    news && h('span', { class: 'row-news' }, news));
 }
 
 const shortPlace = (place) => place && place.label.split(',')[0];
@@ -291,6 +306,19 @@ function trackLine(parcel) {
     h('circle', { class: 'place', cx: '3%', cy: 9, r: 6 }),
     h('svg', { x: '97%', y: 9, overflow: 'visible' }, h('rect', { class: `place${delivered ? ' reached' : ''}`, x: -6, y: -6, width: 12, height: 12, rx: 2.5 })),
     !delivered && lastOf(parcel) && h('circle', { class: 'here', cx: x, cy: 9, r: 5.5 }));
+}
+
+function carrierCheck(parcel) {
+  const { busy, message, failed } = asking.id === parcel.id ? asking : {};
+  const asked = parcel.carrierAskedAt && (parcel.carrierAnswered === false
+    ? `17TRACK could not reach the carrier on its last try, ${ago(parcel.carrierAskedAt)}.`
+    : `17TRACK last asked the carrier ${ago(parcel.carrierAskedAt)}.`);
+  return h('div', { class: 'carrier-check' },
+    h('p', {}, asked ? `${asked} It does this by itself every 6 to 24 hours.` : '17TRACK asks the carrier by itself every 6 to 24 hours.'),
+    h('button', { class: `button primary${busy ? ' is-busy' : ''}`, type: 'button', 'data-key': 'ask', onclick: () => askNow(parcel.id) },
+      icon('refresh'), busy ? 'Asking the carrier…' : 'Ask the carrier now'),
+    message && h('p', { class: failed ? 'field-error' : null, role: 'alert' }, message),
+    h('p', { class: 'hint' }, 'Uses 1 of the parcels left in your 17TRACK account.'));
 }
 
 function detailView(parcel) {
@@ -331,6 +359,7 @@ function detailView(parcel) {
         place('Sender', sender, placeNote(sender, parcel.userSender), ring),
         !delivered && place('Last known location', last, [last?.time && ago(last.time), placeNote(last)].filter(Boolean).join('. '), dot, true),
         place(delivered ? 'Delivered to' : 'Delivery', dest, placeNote(dest, parcel.userDest), square)),
+      parcel.live && !delivered && parcel.noteCode !== 'unregistered' && getKey() && carrierCheck(parcel),
       parcel.events?.length ? [
         h('h3', {}, 'History'),
         h('ol', { class: 'events' }, parcel.events.map((event) => h('li', {},
@@ -338,7 +367,7 @@ function detailView(parcel) {
           h('time', { datetime: event.time }, [event.location, formatDate(event.time, { dateStyle: 'medium', timeStyle: 'short' })].filter(Boolean).join(', '))))),
       ] : null,
       h('div', { class: 'detail-links' },
-        !parcel.sample && !parcel.live && getKey() && h('button', { class: 'button primary', type: 'button', onclick: () => goLive(parcel) }, 'Track this live'),
+        !parcel.sample && (!parcel.live || parcel.noteCode === 'unregistered') && getKey() && h('button', { class: 'button primary', type: 'button', onclick: () => goLive(parcel) }, 'Track this live'),
         !parcel.sample && h('a', { class: 'button', href: `https://t.17track.net/en#nums=${encodeURIComponent(parcel.number)}`, target: '_blank', rel: 'noopener' }, 'Open in 17TRACK', icon('link')),
         parcel.carrierUrl && h('a', { class: 'button', href: parcel.carrierUrl, target: '_blank', rel: 'noopener' }, 'Carrier website', icon('link')))),
   ];
@@ -385,25 +414,23 @@ function removeSamples() {
 
 /* ---------- live updates ---------- */
 
-async function applyResult(id, result) {
+async function applyResult(id, result, { onDemand = false } = {}) {
+  if (!find(id) || !result) return;
+  const changes = await readResult(find(id), result);
   const parcel = find(id);
-  if (!parcel || !result) return;
+  if (!parcel || (!onDemand && isBehind(parcel, result))) return; // removed, or overtaken by an on-demand check
+  if (changes.needsPlaces) syncError = 'Place search did not answer, so the map may be behind. The next check tries again.';
+  if (onDemand) changes.askedAt = changes.carrierAskedAt || changes.checkedAt;
   const before = placesOf(parcel).length;
-  let changes;
-  try {
-    changes = await readResult(parcel, result);
-  } catch (error) {
-    syncError = error.message; // place lookup failed: keep what we had, the next check tries again
-    return;
-  }
-  if (!find(id)) return; // removed while places were being looked up
   patch(id, changes);
   if (id === selectedId && placesOf(find(id)).length !== before) globe.frame(placesOf(find(id)));
 }
 
 async function refresh({ byHand = false, only } = {}) {
   if (syncing || !getKey()) return;
-  const due = parcels.filter((parcel) => parcel.live && (only ? parcel.id === only : byHand || parcel.needsPlaces || !isDelivered(parcel)));
+  // carrierAskedAt is missing on parcels saved before places in France and seven other countries were found: read those again too.
+  const wanted = (parcel) => parcel.needsPlaces || !isDelivered(parcel) || parcel.carrierAskedAt === undefined;
+  const due = parcels.filter((parcel) => parcel.live && (only ? parcel.id === only : byHand || wanted(parcel)));
   if (!due.length) return;
   syncing = true;
   render();
@@ -416,6 +443,32 @@ async function refresh({ byHand = false, only } = {}) {
     syncError = error.message;
   }
   syncing = false;
+  render();
+}
+
+async function askNow(id) {
+  if (asking.busy) return;
+  const parcel = find(id);
+  const key = (event) => `${event.time}|${event.text}`;
+  const known = new Set((parcel.events || []).map(key));
+  asking = { id, busy: true };
+  render();
+  try {
+    const result = await askCarrier(parcel);
+    if (!['ok', 'pending'].includes(result.state)) throw new Error(result.message);
+    const fresh = (result.events || []).filter((event) => !known.has(key(event))).length;
+    // An empty answer must not wipe the history that is already here.
+    if (result.events?.length) await applyResult(id, result, { onDemand: true });
+    let message = fresh ? `${fresh} new ${fresh === 1 ? 'update' : 'updates'} from the carrier.` : 'The carrier has nothing newer.';
+    if (!result.events?.length && !known.size) {
+      message = 'The carrier has nothing on this number. If the 17TRACK website does show updates, edit this parcel and choose the carrier named there.';
+    }
+    const left = await checkKey().catch(() => null);
+    if (Number.isFinite(left?.remaining)) message += ` ${left.remaining} of ${left.total} parcels left in your 17TRACK account.`;
+    asking = { id, message };
+  } catch (error) {
+    asking = { id, message: error.message, failed: true };
+  }
   render();
 }
 
@@ -438,7 +491,7 @@ async function goLive(parcel) {
     }
     if (!['ok', 'pending'].includes(result.state)) throw new Error(result.message);
     // What was typed by hand stays as the route until it is cleared in the form.
-    patch(parcel.id, { live: true, userSender: parcel.userSender || parcel.sender, userDest: parcel.userDest || parcel.dest });
+    if (!parcel.live) patch(parcel.id, { live: true, userSender: parcel.userSender || parcel.sender, userDest: parcel.userDest || parcel.dest });
     await applyResult(parcel.id, result);
     watchNew(parcel.id);
   } catch (error) {
@@ -583,6 +636,12 @@ async function submitParcel(number) {
       result = await addNumber(parcel);
       if (result.state === 'carrier_unknown') return showError('f-carrier', result.message);
       if (!['ok', 'pending'].includes(result.state)) throw new Error(result.message);
+      // What the other carrier said does not belong to this one.
+      if (newCarrier) {
+        Object.assign(parcel, {
+          status: 'NotFound', events: [], sender: null, dest: null, last: null, eta: '', carrierUrl: '', askedAt: '', carrierAskedAt: '',
+        });
+      }
     }
   } else {
     if (!from) return showError('f-from', 'Enter the city it was sent from.');
@@ -641,8 +700,8 @@ function drawConnect({ error = '', account = null, busy = false } = {}) {
   }
   const others = (account?.items || []).filter((item) => !parcels.some((parcel) => parcel.number === item.number));
   body.replaceChildren(
-    h('p', {}, 'Live tracking is on. Parcels are checked every 15 minutes while this page is open.'),
-    account && Number.isFinite(account.remaining) && h('p', {}, `${account.remaining} of ${account.total} parcels left in your 17TRACK account. Checking a parcel again is free.`),
+    h('p', {}, 'Live tracking is on. This page reads 17TRACK every 15 minutes while it is open, and 17TRACK asks the carriers every 6 to 24 hours.'),
+    account && Number.isFinite(account.remaining) && h('p', {}, `${account.remaining} of ${account.total} parcels left in your 17TRACK account. A new parcel uses 1, and so does “Ask the carrier now”. Everything else is free.`),
     others.length > 0 && h('div', { class: 'notice' },
       h('p', {}, `Your 17TRACK account has ${others.length} ${others.length === 1 ? 'parcel that is' : 'parcels that are'} not on this globe.`),
       h('button', { class: 'text-button', type: 'button', onclick: () => importParcels(others) }, others.length === 1 ? 'Add it' : 'Add them')),

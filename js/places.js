@@ -45,7 +45,9 @@ for (let a = 65; a <= 90; a++) {
   for (let b = 65; b <= 90; b++) {
     const code = String.fromCharCode(a, b);
     const name = regionNames.of(code);
-    if (name !== code) countryCodes.set(name.toLowerCase(), code);
+    // Retired codes share a name with the current one (FX and FR are both "France") and find no places.
+    const current = new Intl.Locale(`und-${code}`).region === code;
+    if (current && name !== code) countryCodes.set(name.toLowerCase(), code);
   }
 }
 const ALIASES = {

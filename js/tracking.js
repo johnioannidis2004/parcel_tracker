@@ -84,6 +84,12 @@ export async function fetchParcels(parcels) {
   return found;
 }
 
+/** Has 17TRACK ask the carrier right away. Uses 1 of the parcels left in the account. */
+export async function askCarrier(parcel) {
+  const { results } = await ask({ action: 'now', items: [toItem(parcel)] });
+  return results[0] || { state: 'error', message: '17TRACK sent back an empty answer. Try again later.' };
+}
+
 export async function listAccount() {
   const items = [];
   for (let page = 1, pages = 1; page <= Math.min(pages, 10); page++) {
@@ -127,12 +133,59 @@ async function lastKnown(events) {
   return country;
 }
 
+const at = (time) => Date.parse(time) || 0;
+const newest = (events) => at(events?.[0]?.time);
+
+/**
+ * 17TRACK's saved copy can be older than what an on-demand check already brought (askedAt).
+ * True when taking it would put the parcel back in time.
+ */
+export function isBehind(parcel, result) {
+  if (!parcel.askedAt) return false;
+  if (result.state === 'pending') return true;
+  return result.state === 'ok' && at(result.synced?.time) < at(parcel.askedAt) && newest(result.events) < newest(parcel.events);
+}
+
+const FROM_CARRIER = ['checkedAt', 'note', 'noteCode', 'status', 'carrierKey', 'carrierName', 'carrierUrl', 'eta', 'events',
+  'sender', 'dest', 'last', 'needsPlaces', 'carrierAskedAt', 'carrierAnswered', 'askedAt'];
+
+/** Daybook reads the same saved copy, so its version of a parcel must not undo an on-demand check either. */
+export function keepNews(mine, theirs) {
+  const behind = mine?.askedAt && theirs.live && mine.carrierKey === theirs.carrierKey && newest(theirs.events) < newest(mine.events);
+  return behind ? { ...theirs, ...Object.fromEntries(FROM_CARRIER.map((name) => [name, mine[name]])) } : theirs;
+}
+
 /** Returns the fields to change on a parcel after hearing back from 17TRACK. */
 export async function readResult(parcel, result) {
   const now = new Date().toISOString();
   if (result.state !== 'ok') {
     return { checkedAt: now, note: result.message, noteCode: result.state };
   }
+  let places;
+  try {
+    places = { ...await readPlaces(result), needsPlaces: false };
+  } catch {
+    places = { needsPlaces: true }; // the map waits for the next check, the news does not
+  }
+  return {
+    checkedAt: now,
+    carrierAskedAt: result.synced?.time || '',
+    carrierAnswered: result.synced?.ok !== false,
+    note: '',
+    noteCode: '',
+    status: result.status,
+    carrierKey: result.carrier.key || parcel.carrierKey,
+    carrierName: result.carrier.name || parcel.carrierName,
+    carrierUrl: /^https?:\/\//.test(result.carrier.url || '') ? result.carrier.url : '',
+    eta: result.eta.to || result.eta.from || '',
+    events: result.events.map(({ time, text, location, place }) => ({
+      time, text, location: location || [place.city, place.country].filter(Boolean).join(', '),
+    })),
+    ...places, // needsPlaces is also set by Daybook, when it heard news but could not look up the places
+  };
+}
+
+async function readPlaces(result) {
   const delivered = result.status === 'Delivered';
   const [reportedSender, reportedDest, last] = await Promise.all([
     locate(result.sender), locate(result.recipient), lastKnown(result.events),
@@ -148,19 +201,5 @@ export async function readResult(parcel, result) {
   let dest = reportedDest;
   if (delivered && last && (!dest || (dest.precision === 'country' && last.country === dest.country))) dest = last;
 
-  return {
-    checkedAt: now,
-    note: '',
-    noteCode: '',
-    needsPlaces: false, // Daybook sets this when it heard news but could not look up the places
-    status: result.status,
-    carrierKey: result.carrier.key || parcel.carrierKey,
-    carrierName: result.carrier.name || parcel.carrierName,
-    carrierUrl: /^https?:\/\//.test(result.carrier.url || '') ? result.carrier.url : '',
-    eta: result.eta.to || result.eta.from || '',
-    events: result.events.map(({ time, text, location, place }) => ({
-      time, text, location: location || [place.city, place.country].filter(Boolean).join(', '),
-    })),
-    sender, dest, last,
-  };
+  return { sender, dest, last };
 }
