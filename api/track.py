@@ -8,7 +8,12 @@ POST /api/track with JSON {"action": ..., ...}:
   check                      -> how much registration quota is left
   add    {"items": [...]}    -> register numbers that are new, then read them
   fetch  {"items": [...]}    -> read numbers that are already registered
+  now    {"items": [one]}    -> have the carrier asked right away (uses 1 quota)
   list   {"page": 1}         -> numbers already in the 17TRACK account
+
+"fetch" is free but returns the copy 17TRACK saved when it last asked the
+carrier, which it does by itself every 6 to 24 hours. "now" is the way to get
+anything newer than that copy.
 
 An item is {"number": "...", "carrier": 100001 (optional), "tag": "..." (optional)}.
 """
@@ -34,6 +39,9 @@ CARRIER_UNKNOWN = -18019903
 DAILY_LIMIT = -18019907
 QUOTA_EMPTY = -18019908
 NO_INFO_YET = -18019909
+CARRIER_NO_ANSWER = (-18019815, -18019816, -18019817)
+CARRIER_NOT_ON_DEMAND = -18019818
+ACCOUNT_NOT_ON_DEMAND = -18019912
 
 
 class ApiError(Exception):
@@ -47,7 +55,7 @@ class ApiError(Exception):
 BAD_KEY = ApiError(401, "bad_key", "17TRACK did not accept this key. Check that you copied all of it.")
 
 
-def call(path, payload, key):
+def call(path, payload, key, timeout=20):
     """POST to 17TRACK and return the decoded body, or raise ApiError."""
     request = urllib.request.Request(
         f"{UPSTREAM}/{path}",
@@ -56,7 +64,7 @@ def call(path, payload, key):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             body = json.loads(response.read())
     except urllib.error.HTTPError as error:
         if error.code == 401:
@@ -95,16 +103,16 @@ def clean_address(address):
     return {name: value for name, value in place.items() if value not in (None, "")}
 
 
+def moment(value):
+    """Sortable time. Anything that is not a readable time sorts as the oldest."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError, OverflowError, OSError):
+        return float("-inf")
+
+
 def event_moment(event):
-    """Sortable time. Events without a readable time sort as the oldest."""
-    for field in ("time_utc", "time_iso"):
-        value = event.get(field)
-        if value:
-            try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-            except (ValueError, OverflowError, OSError):
-                continue
-    return float("-inf")
+    return max(moment(event.get("time_utc")), moment(event.get("time_iso")))
 
 
 def clean_event(event):
@@ -130,13 +138,18 @@ def clean_parcel(item):
         raw_events = [info["latest_event"]]
     raw_events.sort(key=event_moment, reverse=True)
 
-    carrier = (providers[0].get("provider") or {}) if providers else {}
+    named = [provider.get("provider") or {} for provider in providers]
+    carrier = next((one for one in named if one.get("key") == item.get("carrier")), named[0] if named else {})
+    syncs = [provider for provider in providers if provider.get("latest_sync_time")]
+    latest_sync = max(syncs, key=lambda provider: moment(provider["latest_sync_time"]), default={})
     eta = metrics.get("estimated_delivery_date") or {}
     return {
         "number": item.get("number"),
         "state": "ok",
         "carrier": {
-            "key": carrier.get("key") or item.get("carrier"),
+            # The registered carrier, not the one listed first in the record: 17TRACK
+            # finds a record by number and registered carrier together.
+            "key": item.get("carrier") or carrier.get("key"),
             "name": carrier.get("name"),
             "url": carrier.get("homepage"),
         },
@@ -144,6 +157,8 @@ def clean_parcel(item):
         "sender": clean_address(shipping.get("shipper_address")),
         "recipient": clean_address(shipping.get("recipient_address")),
         "eta": {"from": eta.get("from"), "to": eta.get("to")},
+        # When 17TRACK last asked the carrier, and whether the carrier answered.
+        "synced": {"time": latest_sync.get("latest_sync_time"), "ok": latest_sync.get("latest_sync_status") != "Failure"},
         "events": [clean_event(event) for event in raw_events[:60]],
     }
 
@@ -157,27 +172,65 @@ def clean_rejection(item):
         CARRIER_UNKNOWN: ("carrier_unknown", "17TRACK could not tell which carrier this is. Choose the carrier."),
         QUOTA_EMPTY: ("quota", "Your 17TRACK account has no registrations left."),
         DAILY_LIMIT: ("quota", "Your 17TRACK account reached its daily limit."),
+        CARRIER_NOT_ON_DEMAND: ("not_on_demand", "17TRACK cannot ask this carrier on demand. It still checks by itself every 6 to 24 hours."),
+        ACCOUNT_NOT_ON_DEMAND: ("not_on_demand", "Your 17TRACK account does not include on-demand checks."),
+        **dict.fromkeys(CARRIER_NO_ANSWER, ("no_answer", "The carrier did not answer 17TRACK. Try again later.")),
     }
     state, message = known.get(code, ("error", error.get("message") or "17TRACK rejected this number."))
     return {"number": item.get("number"), "state": state, "message": message}
 
 
-def read_numbers(items, key):
-    """Current tracking state for registered numbers, keyed by number."""
-    query = []
-    for item in items:
-        entry = {"number": item["number"]}
-        if item.get("carrier"):
-            entry["carrier"] = item["carrier"]
-        query.append(entry)
-    data = call("gettrackinfo", query, key).get("data") or {}
-
+def newest_by_number(records):
+    """One number can have a record per carrier. Keep the one with the latest news."""
     results = {}
-    for item in data.get("accepted") or []:
-        results.setdefault(item.get("number"), clean_parcel(item))
+    for parcel in map(clean_parcel, records):
+        known = results.get(parcel["number"])
+        if not known or newest_event(parcel) > newest_event(known):
+            results[parcel["number"]] = parcel
+    return results
+
+
+def newest_event(parcel):
+    return moment(parcel["events"][0]["time"]) if parcel["events"] else float("-inf")
+
+
+def to_query(item):
+    return {name: item[name] for name in ("number", "carrier") if item.get(name)}
+
+
+def read_answer(data):
+    results = newest_by_number(data.get("accepted") or [])
     for item in data.get("rejected") or []:
         results.setdefault(item.get("number"), clean_rejection(item))
     return results
+
+
+def read_numbers(items, key):
+    """Current tracking state for registered numbers, keyed by number."""
+    return read_answer(call("gettrackinfo", [to_query(item) for item in items], key).get("data") or {})
+
+
+def fetch_numbers(items, key):
+    """As read_numbers, but a carrier that does not match the account is not held against the number."""
+    results = read_numbers(items, key)
+    retry = [
+        {"number": item["number"]} for item in items
+        if item.get("carrier") and results.get(item["number"], {}).get("state") not in ("ok", "pending")
+    ]
+    if retry:
+        results.update({
+            number: result for number, result in read_numbers(retry, key).items()
+            if result["state"] in ("ok", "pending")
+        })
+    return results
+
+
+def check_now(items, key):
+    """Have 17TRACK ask the carrier, unless it did so in the past 3 hours. Uses 1 quota either way."""
+    if len(items) != 1:
+        raise ApiError(400, "bad_request", "Send one tracking number.")
+    query = {**to_query(items[0]), "cacheLevel": 0}  # 1 would skip the 3-hour copy, for 10 quotas
+    return read_answer(call("getRealTimeTrackInfo", [query], key, timeout=35).get("data") or {})
 
 
 def add_numbers(items, key):
@@ -254,7 +307,9 @@ def respond(body, key):
     if action == "add":
         return {"results": list(add_numbers(read_items(body), key).values())}
     if action == "fetch":
-        return {"results": list(read_numbers(read_items(body), key).values())}
+        return {"results": list(fetch_numbers(read_items(body), key).values())}
+    if action == "now":
+        return {"results": list(check_now(read_items(body), key).values())}
     if action == "list":
         page = body.get("page", 1)
         if not isinstance(page, int) or not 1 <= page <= 1000:
