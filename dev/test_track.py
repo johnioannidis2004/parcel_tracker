@@ -28,6 +28,7 @@ def one(**body):
 class TrackTest(unittest.TestCase):
     def setUp(self):
         fake17.Fake17.registered.clear()
+        fake17.Fake17.on_demand = 0
 
     def test_check_reports_quota(self):
         self.assertEqual(ask(action="check"), (200, {"remaining": 198, "total": 200}))
@@ -66,8 +67,47 @@ class TrackTest(unittest.TestCase):
         self.assertEqual(one(action="add", items=[{"number": "NOCARRIER1"}])["state"], "carrier_unknown")
         self.assertEqual(one(action="add", items=[{"number": "NOCARRIER1", "carrier": 7071}])["state"], "pending")
 
+    def test_record_is_read_again_with_the_carrier_it_returned(self):
+        first = one(action="fetch", items=[{"number": "FAKE0000003"}])
+        again = one(action="fetch", items=[{"number": "FAKE0000003", "carrier": first["carrier"]["key"]}])
+        self.assertEqual((first["state"], again["state"]), ("ok", "ok"))
+        self.assertEqual(again["carrier"]["name"], "Hellenic Post")
+
+    def test_fetch_recovers_from_a_wrong_saved_carrier(self):
+        parcel = one(action="fetch", items=[{"number": "FAKE0000003", "carrier": 10021}])
+        self.assertEqual((parcel["state"], parcel["carrier"]["key"]), ("ok", 3011))
+
+    def test_choosing_another_carrier_still_registers_it(self):
+        self.assertEqual(one(action="add", items=[{"number": "FAKE0000003", "carrier": 10021}])["state"], "pending")
+
+    def test_newest_of_two_records_for_one_number_wins(self):
+        old, new = (fake17.record("X", "InTransit", None, None, [fake17.event(f"2026-12-0{day}T10:00:00+00:00", text, "A")])
+                    for day, text in ((1, "old"), (3, "new")))
+        for pair in ([old, new], [new, old]):
+            self.assertEqual(track.newest_by_number(pair)["X"]["events"][0]["text"], "new")
+
+    def test_fetch_says_when_the_carrier_was_last_asked(self):
+        parcel = one(action="fetch", items=[{"number": "SLOW0000001"}])
+        self.assertEqual(parcel["synced"], {"time": "2026-12-28T02:00:00Z", "ok": True})
+
+    def test_on_demand_check_returns_news_and_uses_quota(self):
+        parcel = one(action="now", items=[{"number": "SLOW0000001", "carrier": 100001}])
+        self.assertEqual((parcel["status"], parcel["events"][0]["text"]), ("OutForDelivery", "Out for delivery"))
+        self.assertEqual(ask(action="check")[1]["remaining"], 197)
+
+    def test_only_an_on_demand_check_uses_quota(self):
+        one(action="fetch", items=[{"number": "SLOW0000001"}])
+        self.assertEqual(ask(action="check")[1]["remaining"], 198)
+
+    def test_on_demand_check_explains_an_unsupported_carrier(self):
+        parcel = one(action="now", items=[{"number": "FAKE0000002", "carrier": 21051}])
+        self.assertEqual(parcel["state"], "not_on_demand")
+
+    def test_on_demand_check_takes_one_number(self):
+        self.assertEqual(ask(action="now", items=[{"number": "SLOW0000001"}, {"number": "FAKE0000001"}])[0], 400)
+
     def test_list(self):
-        self.assertEqual([i["number"] for i in ask(action="list")[1]["items"]], ["FAKE0000001", "FAKE0000002"])
+        self.assertEqual([i["number"] for i in ask(action="list")[1]["items"]], list(fake17.KNOWN))
 
     def test_bad_input(self):
         for body in ({"action": "fetch", "items": []}, {"action": "fetch", "items": [{"number": "a b"}]},
