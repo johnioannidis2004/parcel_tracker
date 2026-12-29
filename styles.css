@@ -193,6 +193,10 @@ a { color: var(--color-primary); text-underline-offset: 0.18em; }
 .ends { display: flex; justify-content: space-between; gap: 16px; font-size: 0.875rem; color: var(--color-muted); }
 .ends span:last-child { text-align: right; }
 .row-last { display: block; margin-top: 6px; font-size: 0.9375rem; }
+.row-news {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  margin-top: 2px; font-size: 0.875rem; color: var(--color-muted); overflow-wrap: anywhere;
+}
 
 .empty { padding: 20px 20px 28px; display: grid; gap: 14px; justify-items: start; }
 .empty h2 { font-size: 1.375rem; font-weight: 600; line-height: 1.25; letter-spacing: -0.01em; }
@@ -233,6 +237,8 @@ a { color: var(--color-primary); text-underline-offset: 0.18em; }
 .places dt { font-size: 0.875rem; color: var(--color-muted); }
 .places dd { grid-column: 2; font-weight: 500; }
 .places small { display: block; font-size: 0.875rem; font-weight: 400; color: var(--color-muted); }
+
+.carrier-check { display: grid; justify-items: start; gap: 8px; margin-top: 24px; font-size: 0.9375rem; }
 
 .detail h3 { margin: 28px 0 10px; font-size: 1rem; font-weight: 600; }
 .events li { padding: 10px 0; border-top: 1px solid var(--color-line); }

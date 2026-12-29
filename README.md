@@ -12,11 +12,17 @@ A solid line is the part already travelled and a dotted line is what is left. Th
 
 Carrier data comes from [17TRACK](https://www.17track.net/), which covers more than 3,000 carriers. You need your own key:
 
-1. Create an account at [api.17track.net](https://api.17track.net/). New accounts get 200 parcels free. Checking a parcel again costs nothing.
+1. Create an account at [api.17track.net](https://api.17track.net/). New accounts get 200 parcels free.
 2. Copy the security key from [Settings](https://api.17track.net/admin/settings).
 3. On the site, choose **Connect** at the bottom of the parcel list and paste the key.
 
 Without a key you can still add parcels and fill in the cities yourself.
+
+### How fresh the news is
+
+17TRACK asks each carrier by itself every 6 to 24 hours and saves the answer. While this site is open it reads that saved copy every 15 minutes, which is free. The copy can be behind what the 17TRACK website shows.
+
+**Ask the carrier now**, on a parcel's page, gets the latest. It uses 1 of the parcels left in your 17TRACK account. 17TRACK cannot do this for USPS, Royal Mail, Australia Post and a few others.
 
 ## Daybook
 
@@ -46,7 +52,9 @@ Run it locally with Python 3.11 or newer:
 ```
 python dev/serve.py          # real 17TRACK
 python dev/serve.py --fake   # stand-in data, key: local-test-key-0001
-python dev/test_track.py     # tests
+python dev/test_track.py     # tests for the relay
+node dev/test_tracking.mjs   # tests for keeping the newest news
+node dev/test_places.mjs     # tests for reading country names
 node dev/test_daybook.mjs    # tests for sharing the list
 ```
 
